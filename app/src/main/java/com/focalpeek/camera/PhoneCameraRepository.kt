@@ -3,7 +3,9 @@ package com.focalpeek.camera
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.util.Log
 import com.focalpeek.data.model.PhoneCameraInfo
+import com.focalpeek.data.model.ReferenceSensor.DIAGONAL_MM
 
 /**
  * Enumerates all phone cameras through Camera2, including the physical
@@ -22,6 +24,7 @@ class PhoneCameraRepository(private val context: Context) {
      */
     fun listCameras(): List<PhoneCameraInfo> {
         val logicalIds = runCatching { cameraManager.cameraIdList }.getOrNull() ?: return emptyList()
+        Log.d(TAG, "logical camera IDs: ${logicalIds.toList()}")
         val cameras = mutableListOf<PhoneCameraInfo>()
         for (logicalId in logicalIds) {
             val physicalIds = physicalCameraIds(logicalId)
@@ -34,7 +37,19 @@ class PhoneCameraRepository(private val context: Context) {
                 }
             }
         }
-        return cameras.sortedByDescending { it.horizontalFovDeg ?: 0.0 }
+        val sorted = cameras.sortedByDescending { it.horizontalFovDeg ?: 0.0 }
+        Log.d(TAG, "Enumerated ${sorted.size} phone cameras")
+        sorted.forEach { c ->
+            Log.d(
+                TAG,
+                "camera ${c.id}${c.logicalParentId?.let { " (logical $it)" } ?: ""}: ${c.name}, " +
+                    "sensor ${c.sensorPhysicalWidthMm}x${c.sensorPhysicalHeightMm}mm, " +
+                    "focal ${c.lensFocalLengthMm}mm, maxZoom ${c.maxDigitalZoom}, " +
+                    "FOV H=${c.horizontalFovDeg} V=${c.verticalFovDeg} D=${c.diagonalFovDeg}, " +
+                    "35mm-equiv ${c.equivalent35mmFocalLengthMm}mm"
+            )
+        }
+        return sorted
     }
 
     /**
@@ -46,8 +61,11 @@ class PhoneCameraRepository(private val context: Context) {
     private fun physicalCameraIds(logicalId: String): Array<String> =
         try {
             val method = CameraManager::class.java.getMethod("getPhysicalCameraIds", String::class.java)
-            method.invoke(cameraManager, logicalId) as? Array<String> ?: emptyArray()
+            val result = method.invoke(cameraManager, logicalId) as? Array<String> ?: emptyArray()
+            Log.d(TAG, "getPhysicalCameraIds($logicalId) = ${result.toList()}")
+            result
         } catch (e: Exception) {
+            Log.w(TAG, "getPhysicalCameraIds($logicalId) failed: $e")
             emptyArray()
         }
 
@@ -57,16 +75,25 @@ class PhoneCameraRepository(private val context: Context) {
 
     private fun toInfo(cameraId: String, logicalParentId: String?): PhoneCameraInfo? {
         val c = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull()
-            ?: return null
+            ?: run {
+                Log.w(TAG, "skipping $cameraId: cannot read characteristics")
+                return null
+            }
 
         val focalLengthMm = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.firstOrNull()
             ?.toDouble()
 
         val physicalSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            ?: return null
+            ?: run {
+                Log.w(TAG, "skipping $cameraId: no SENSOR_INFO_PHYSICAL_SIZE")
+                return null
+            }
         val pixelArray = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            ?: return null
+            ?: run {
+                Log.w(TAG, "skipping $cameraId: no SENSOR_INFO_PIXEL_ARRAY_SIZE")
+                return null
+            }
         val activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             ?: return null
         val maxDigitalZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
@@ -103,13 +130,13 @@ class PhoneCameraRepository(private val context: Context) {
         }
         val diagonalMm = kotlin.math.hypot(physicalSize.width.toDouble(), physicalSize.height.toDouble())
         val equivalent = focalLengthMm?.let { f ->
-            (ReferenceSensorConstant * f / diagonalMm).toInt()
+            (DIAGONAL_MM * f / diagonalMm).toInt()
         }
         val label = if (equivalent != null) "${equivalent}mm" else "FOV unknown"
         return "$facingName camera, $label"
     }
 
     private companion object {
-        const val ReferenceSensorConstant = 43.2665
+        const val TAG = "FocalPeek"
     }
 }

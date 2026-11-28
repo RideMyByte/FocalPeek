@@ -2,6 +2,7 @@ package com.focalpeek.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -396,6 +397,7 @@ fun MainScreen(
                         factory = { ctx ->
                             val view = CameraPreviewView(ctx)
                             view.onStatus = { cameraStatus = it }
+                            view.onPreviewRunning = { cameraStatus = null }
                             view.onPreviewSize = { w, h ->
                                 if (h > 0) previewAspect = w.toFloat() / h
                             }
@@ -556,7 +558,13 @@ private fun computeSimulation(
     }
     val target = SimulationMath.targetView(focal, factor, body.sensorWidthMm, body.sensorHeightMm)
 
-    val specs = cameras.mapNotNull { cam ->
+    // Only back-facing cameras are candidates: the simulation frames a scene
+    // in front of the user, and the front (selfie) camera must never be picked
+    // – not even when its FOV happens to match the target better.
+    val candidates = cameras
+        .filter { it.facing == PhoneCameraInfo.FACING_BACK }
+        .ifEmpty { cameras }
+    val specs = candidates.mapNotNull { cam ->
         val fov = CalibrationUtil.calibratedFov(
             cam.horizontalFovDeg,
             cam.verticalFovDeg,
@@ -569,6 +577,11 @@ private fun computeSimulation(
             null
         }
     }
+    Log.d(
+        TAG,
+        "Target: H-FOV ${target.horizontalFovDeg} deg, equiv ${target.equivalentFocalMm} mm " +
+            "(lens ${focal} mm x TC ${factor} on ${body.name})"
+    )
     val pick = SimulationMath.selectPhoneCamera(specs, target)
     if (pick == null) {
         return SimResult(
@@ -581,6 +594,11 @@ private fun computeSimulation(
             "No phone camera with a known field of view is available.",
         )
     }
+    Log.d(
+        TAG,
+        "Pick: camera ${pick.cameraId}, digital zoom ${pick.digitalZoom}, " +
+            "clamped=${pick.zoomClamped}, tooWide=${pick.targetTooWide}"
+    )
     val camera = cameras.firstOrNull { it.id == pick.cameraId }
     val warning = when {
         pick.targetTooWide -> "Target is wider than the widest phone camera – showing the widest view instead."
@@ -753,3 +771,5 @@ private fun shortCameraLabel(camera: PhoneCameraInfo): String {
     }
     return if (equivalent != null) "$facing ${equivalent.toInt()} mm" else facing
 }
+
+private const val TAG = "FocalPeek"

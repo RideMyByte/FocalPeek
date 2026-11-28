@@ -1,6 +1,10 @@
 package com.focalpeek.camera
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
@@ -12,9 +16,13 @@ import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.focalpeek.math.CropRegion
 
 /**
@@ -37,6 +45,17 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     private var previewSurface: Surface? = null
     private var surfaceReady = false
 
+    /**
+     * The camera the UI last requested, kept so it can be reopened after the
+     * system disconnects the device (e.g. while the app is in the background)
+     * or after the preview surface is recreated.
+     */
+    private var desiredCameraId: String? = null
+    private var desiredZoom: Double = 1.0
+    private var reopenPending = false
+    private var reopenAttempts = 0
+    private var lastError = -1
+
     /** Camera currently open (null while closed). */
     var currentCameraId: String? = null
         private set
@@ -58,11 +77,64 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
         surfaceTextureListener = this
     }
 
+    private val resumeObserver = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) tryReopenOnResume()
+    }
+
+    /**
+     * ACTION_USER_PRESENT fires when the screen turns on and the keyguard is
+     * dismissed. The activity is already resumed while the keyguard is up, so
+     * ON_RESUME alone is not enough: a session that was denied while the
+     * device was locked can only be re-acquired once the user is actually
+     * present.
+     */
+    private val userPresentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_USER_PRESENT) tryReopenOnResume()
+        }
+    }
+
+    /**
+     * The [LifecycleOwner] hosting this view (the activity). The view context
+     * may be wrapped, so walk the wrapper chain before giving up.
+     */
+    private val lifecycleOwner: LifecycleOwner?
+        get() {
+            var c: Context? = context
+            while (c != null) {
+                if (c is LifecycleOwner) return c
+                c = (c as? ContextWrapper)?.baseContext
+            }
+            return null
+        }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Re-acquire the camera when the app returns to the foreground. While
+        // in the background the system denies camera access (error code 3), so
+        // a previous reconnection loop may have given up; the first foreground
+        // event is the moment the open can succeed again.
+        lifecycleOwner?.lifecycle?.addObserver(resumeObserver)
+        context.registerReceiver(
+            userPresentReceiver,
+            IntentFilter(Intent.ACTION_USER_PRESENT),
+            Context.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    override fun onDetachedFromWindow() {
+        lifecycleOwner?.lifecycle?.removeObserver(resumeObserver)
+        runCatching { context.unregisterReceiver(userPresentReceiver) }
+        super.onDetachedFromWindow()
+    }
+
     /**
      * Opens [cameraId] (or just re-applies [zoom] when already open) and
      * starts the preview. No-op when the same camera and zoom are active.
      */
     fun startCamera(cameraId: String, zoom: Double = 1.0) {
+        desiredCameraId = cameraId
+        desiredZoom = zoom
         if (cameraId == currentCameraId && kotlin.math.abs(zoom - currentZoom) < 0.001f) return
         if (cameraId == currentCameraId) {
             setZoom(zoom)
@@ -71,8 +143,6 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
         currentCameraId = cameraId
         if (!surfaceReady) {
             // Surface not ready yet; onSurfaceTextureAvailable will open it.
-            pendingOpenId = cameraId
-            pendingZoom = zoom
             return
         }
         openCamera(cameraId, zoom)
@@ -85,6 +155,8 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
 
     fun stopCamera() {
         currentCameraId = null
+        reopenPending = false
+        reopenAttempts = 0
         closeCamera()
     }
 
@@ -99,11 +171,9 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
 
     // --- internals --------------------------------------------------------
 
-    private var pendingOpenId: String? = null
-    private var pendingZoom: Double = 1.0
-
     private fun openCamera(cameraId: String, zoom: Double) {
         closeCamera()
+        currentZoom = zoom
         val surfaceTexture = this.surfaceTexture ?: run {
             onStatus?.invoke("Preview surface not ready")
             return
@@ -115,6 +185,7 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             return
         }
         surfaceTexture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
+        Log.d(TAG, "Opening camera $cameraId with preview buffer ${bufferSize.width}x${bufferSize.height}")
         val surface = Surface(surfaceTexture)
         previewSurface = surface
         onPreviewSize?.invoke(bufferSize.width, bufferSize.height)
@@ -144,7 +215,10 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
 
     private val stateCallback = object : CameraDevice.StateCallback() {
         override fun onOpened(device: CameraDevice) {
+            reopenAttempts = 0
+            Log.d(TAG, "Camera ${device.id} opened")
             cameraDevice = device
+            currentCameraId = device.id
             val surface = previewSurface ?: return
             try {
                 device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
@@ -164,16 +238,24 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
         }
 
         override fun onDisconnected(device: CameraDevice) {
+            Log.d(TAG, "Camera ${device.id} disconnected; will try to reopen")
+            runCatching { captureSession?.close() }
+            captureSession = null
             device.close()
             if (cameraDevice === device) cameraDevice = null
             currentCameraId = null
+            scheduleReopen()
         }
 
         override fun onError(device: CameraDevice, error: Int) {
+            lastError = error
+            Log.w(TAG, "Camera ${device.id} error, code $error; will try to reopen")
+            runCatching { captureSession?.close() }
+            captureSession = null
             device.close()
             if (cameraDevice === device) cameraDevice = null
             currentCameraId = null
-            onStatus?.invoke("Camera error (code $error)")
+            scheduleReopen()
         }
     }
 
@@ -189,7 +271,9 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val maxZoom = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
                     ?.coerceAtLeast(1f) ?: 1f
-                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.toFloat().coerceIn(1f, maxZoom))
+                val applied = zoom.toFloat().coerceIn(1f, maxZoom)
+                Log.d(TAG, "Zoom ${zoom}x via CONTROL_ZOOM_RATIO -> $applied (max $maxZoom)")
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, applied)
             } else {
                 val activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                     ?: Rect(0, 0, 1, 1)
@@ -200,6 +284,7 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
                     region.left + region.width + activeArray.left,
                     region.top + region.height + activeArray.top,
                 )
+                Log.d(TAG, "Zoom ${zoom}x via SCALER_CROP_REGION $rect")
                 builder.set(CaptureRequest.SCALER_CROP_REGION, rect)
             }
             session.setRepeatingRequest(builder.build(), null, handler)
@@ -217,14 +302,51 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
         previewSurface = null
     }
 
+    /**
+     * Reopens the last requested camera after a disconnect or error. The system
+     * may hand the camera back to other apps (e.g. while we are in the
+     * background), which surfaces as a device error; retrying a few times is
+     * enough in practice.
+     */
+    private fun tryReopenOnResume() {
+        val id = desiredCameraId
+        if (id != null && isAttachedToWindow && cameraDevice == null && captureSession == null && surfaceReady) {
+            reopenAttempts = 0
+            onStatus?.invoke("Reconnecting camera…")
+            openCamera(id, desiredZoom)
+        }
+    }
+
+    private fun scheduleReopen() {
+        if (!isAttachedToWindow || reopenPending) return
+        if (reopenAttempts >= MAX_REOPEN_ATTEMPTS) {
+            Log.w(TAG, "Giving up on reopening camera after $reopenAttempts attempts")
+            val detail = if (lastError >= 0) " (last error code $lastError)" else ""
+            onStatus?.invoke("Camera could not be reopened$detail")
+            return
+        }
+        reopenPending = true
+        reopenAttempts++
+        onStatus?.invoke("Reconnecting camera…")
+        handler.postDelayed({
+            reopenPending = false
+            val id = desiredCameraId
+            if (id == null || !isAttachedToWindow || !surfaceReady) return@postDelayed
+            if (cameraDevice == null && captureSession == null) {
+                Log.d(TAG, "Reopen attempt $reopenAttempts for camera $id")
+                openCamera(id, desiredZoom)
+            }
+        }, REOPEN_DELAY_MS)
+    }
+
     // --- SurfaceTextureListener (main thread) ------------------------------
 
     override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, width: Int, height: Int) {
         surfaceReady = true
         surfaceTexture?.let { st }
-        val pending = pendingOpenId
-        if (pending != null && pending == currentCameraId) {
-            openCamera(pending, pendingZoom)
+        val desired = desiredCameraId
+        if (desired != null && cameraDevice == null && captureSession == null) {
+            openCamera(desired, desiredZoom)
         }
     }
 
@@ -240,5 +362,11 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
 
     override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {
         // New preview frame available.
+    }
+
+    private companion object {
+        const val TAG = "FocalPeek"
+        const val REOPEN_DELAY_MS = 300L
+        const val MAX_REOPEN_ATTEMPTS = 10
     }
 }

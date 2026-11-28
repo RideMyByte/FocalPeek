@@ -1,6 +1,7 @@
 package com.focalpeek.data.model
 
 import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
 import android.util.Size
 import com.focalpeek.data.model.ReferenceSensor.DIAGONAL_MM
 import kotlin.math.atan
@@ -72,8 +73,10 @@ data class PhoneCameraInfo(
         }
 
     companion object {
-        const val FACING_BACK = 0
-        const val FACING_FRONT = 1
-        const val FACING_EXTERNAL = 2
+        // Derived from CameraCharacteristics (not hardcoded literals): the
+        // LENS_FACING_* values must match what the platform/HAL reports.
+        const val FACING_BACK = CameraCharacteristics.LENS_FACING_BACK
+        const val FACING_FRONT = CameraCharacteristics.LENS_FACING_FRONT
+        const val FACING_EXTERNAL = CameraCharacteristics.LENS_FACING_EXTERNAL
     }
 }
