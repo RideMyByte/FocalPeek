@@ -114,6 +114,14 @@ Requires JDK 17 and the Android SDK (compileSdk 36, minSdk 28).
 
 The APK ends up in `app/build/outputs/apk/debug/app-debug.apk`.
 
+### Releases
+
+GitHub Actions builds the APK for every push and pull request. When a push to
+`main` carries a `versionName` (in `app/build.gradle.kts`) that has no tag yet,
+the workflow creates the tag `v<versionName>` and a GitHub release with the
+APK attached. To ship a new version, bump `versionName`/`versionCode` and
+merge to `main`. Releases are debug-signed.
+
 ## Privacy
 
 Everything runs on-device. Profile data and calibration factors are stored
