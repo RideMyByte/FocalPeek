@@ -617,16 +617,26 @@ private fun computeSimulation(
 }
 
 /**
- * Draws the 3:2 (full-frame body) framing rectangle, centered in the 4:3
+ * Draws the 3:2 (full-frame body) framing rectangle, centered in the
  * preview, with rule-of-thirds lines inside.
+ *
+ * The digital zoom matches the sensor's long side to the 36 mm side of the
+ * reference frame, so the frame's long side spans the preview's long side
+ * (vertical in the portrait UI) and the short side is cropped to 2/3 of it.
  */
 private fun DrawScope.drawFramingLines() {
     val stroke = 2.dp.toPx()
     val w = size.width
     val h = size.height
-    val frameHeight = w * 2f / 3f
-    val top = (h - frameHeight) / 2f
-    val frame = Rect(0f, top, w, top + frameHeight)
+    val frame = if (h >= w) {
+        val frameWidth = h * 2f / 3f
+        val left = (w - frameWidth) / 2f
+        Rect(left, 0f, left + frameWidth, h)
+    } else {
+        val frameHeight = w * 2f / 3f
+        val top = (h - frameHeight) / 2f
+        Rect(0f, top, w, top + frameHeight)
+    }
 
     val border = Color.White.copy(alpha = 0.9f)
     val third = Color.White.copy(alpha = 0.35f)

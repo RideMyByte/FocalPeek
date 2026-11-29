@@ -121,9 +121,11 @@ fun CalibrationScreen(
 
     val widthM = widthText.toDoubleOrNull()?.let { if (widthUnit == "cm") it / 100.0 else it }
     val distanceM = distanceText.toDoubleOrNull()?.let { if (distanceUnit == "cm") it / 100.0 else it }
-    val result = if (selectedCamera?.horizontalFovDeg != null) {
+    // The markers measure along the screen's horizontal axis, which in the
+    // portrait UI is usually the sensor's short side.
+    val result = if (selectedCamera?.screenHorizontalFovDeg != null) {
         computeCalibration(
-            baseHorizontalFovDeg = selectedCamera.horizontalFovDeg!!,
+            baseHorizontalFovDeg = selectedCamera.screenHorizontalFovDeg!!,
             leftFraction = leftFraction.toDouble(),
             rightFraction = rightFraction.toDouble(),
             objectWidthM = widthM ?: 0.0,
@@ -321,7 +323,10 @@ fun CalibrationScreen(
                             }
                         }
                         if (result != null) {
-                            val (realFov, factor) = result
+                            // Show the calibrated FOV of the sensor's long side, the
+                            // value the simulation actually uses.
+                            val (_, factor) = result
+                            val realFov = (selectedCamera?.horizontalFovDeg ?: 0.0) * factor
                             Row {
                                 Text(
                                     "Measured object span:",
@@ -527,7 +532,7 @@ private fun objectSpanText(
     rightFraction: Float,
     camera: PhoneCameraInfo?,
 ): String {
-    val fov = camera?.horizontalFovDeg ?: return "unknown"
+    val fov = camera?.screenHorizontalFovDeg ?: return "unknown"
     val nominalHalf = Math.toRadians(fov / 2.0)
     val a1 = atan((leftFraction - 0.5) * tan(nominalHalf))
     val a2 = atan((rightFraction - 0.5) * tan(nominalHalf))
