@@ -112,6 +112,7 @@ class PhoneCameraRepository(private val context: Context) {
             pixelArraySize = pixelArray,
             activeArray = activeArray,
             maxDigitalZoom = maxDigitalZoom,
+            sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
         )
         return info
     }

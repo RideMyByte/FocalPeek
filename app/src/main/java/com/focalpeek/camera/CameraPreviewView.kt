@@ -46,6 +46,13 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     private var surfaceReady = false
 
     /**
+     * Stream size chosen for the open camera. TextureView resets the
+     * SurfaceTexture's default buffer size to the view size on every layout
+     * change, so this has to be re-applied (see [onSurfaceTextureSizeChanged]).
+     */
+    private var previewBufferSize: Size? = null
+
+    /**
      * The camera the UI last requested, kept so it can be reopened after the
      * system disconnects the device (e.g. while the app is in the background)
      * or after the preview surface is recreated.
@@ -69,7 +76,11 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     /** Called when the camera preview is actually running. */
     var onPreviewRunning: ((String) -> Unit)? = null
 
-    /** Called with the preview buffer size (width, height) once the camera opens. */
+    /**
+     * Called with the displayed preview size (width, height) once the camera
+     * opens. The size is already rotated into portrait screen orientation, so
+     * width / height is the aspect ratio of the image as it appears on screen.
+     */
     var onPreviewSize: ((Int, Int) -> Unit)? = null
 
     init {
@@ -184,11 +195,24 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             onStatus?.invoke("Cannot read camera configuration")
             return
         }
+        previewBufferSize = bufferSize
         surfaceTexture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
         Log.d(TAG, "Opening camera $cameraId with preview buffer ${bufferSize.width}x${bufferSize.height}")
         val surface = Surface(surfaceTexture)
         previewSurface = surface
-        onPreviewSize?.invoke(bufferSize.width, bufferSize.height)
+        // Camera2 reports stream sizes in sensor orientation (landscape). The
+        // TextureView rotates the frames upright by SENSOR_ORIENTATION, so for
+        // the portrait-locked UI width and height must be swapped; otherwise
+        // the portrait image is squeezed into a landscape-shaped box.
+        val sensorOrientation = runCatching {
+            cameraManager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SENSOR_ORIENTATION)
+        }.getOrNull() ?: 90
+        if (sensorOrientation % 180 != 0) {
+            onPreviewSize?.invoke(bufferSize.height, bufferSize.width)
+        } else {
+            onPreviewSize?.invoke(bufferSize.width, bufferSize.height)
+        }
 
         try {
             cameraManager.openCamera(cameraId, stateCallback, handler)
@@ -204,13 +228,25 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
         val sizes = map.getOutputSizes(SurfaceTexture::class.java)
             ?: throw CameraAccessException(CameraAccessException.CAMERA_ERROR, "No SurfaceTexture sizes")
         if (sizes.isEmpty()) throw CameraAccessException(CameraAccessException.CAMERA_ERROR, "No preview sizes")
-        // Prefer the largest 4:3-ish size up to ~1440p; otherwise the largest available.
+        // Prefer a stream with the active array's aspect ratio (usually 4:3), so
+        // the preview shows the full sensor width the FOV math is based on.
+        // Among those, take the largest up to ~1440p.
+        val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val sensorAspect = if (active != null && active.height() > 0) {
+            active.width().toDouble() / active.height()
+        } else {
+            4.0 / 3.0
+        }
         val target = 1920L * 1440L
-        val candidate = sizes
-            .filter { it.width >= 640 && it.height >= 480 }
-            .sortedByDescending { it.width.toLong() * it.height.toLong() }
-            .firstOrNull { it.width.toLong() * it.height.toLong() <= target }
-        return candidate ?: sizes.first()
+        fun area(s: Size) = s.width.toLong() * s.height.toLong()
+        val usable = sizes.filter { it.width >= 640 && it.height >= 480 }
+        val matching = usable.filter {
+            kotlin.math.abs(it.width.toDouble() / it.height - sensorAspect) < 0.02
+        }
+        return (matching.filter { area(it) <= target }.maxByOrNull(::area)
+            ?: matching.minByOrNull(::area)
+            ?: usable.filter { area(it) <= target }.maxByOrNull(::area)
+            ?: sizes.maxBy(::area))
     }
 
     private val stateCallback = object : CameraDevice.StateCallback() {
@@ -220,6 +256,12 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             cameraDevice = device
             currentCameraId = device.id
             val surface = previewSurface ?: return
+            // The view may have been re-laid out (new aspect ratio) since
+            // openCamera(), which makes TextureView overwrite the buffer size
+            // with the view size. Re-apply the stream size right before the
+            // session is configured, otherwise the camera picks the nearest
+            // supported size and the image is stretched.
+            applyBufferSize()
             try {
                 device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
@@ -294,6 +336,7 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     }
 
     private fun closeCamera() {
+        previewBufferSize = null
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -351,7 +394,14 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     }
 
     override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, width: Int, height: Int) {
-        // Ignore: buffer size is fixed at open time.
+        // TextureView has just set the default buffer size to the view size;
+        // restore the camera stream size so the frames keep their aspect ratio.
+        applyBufferSize()
+    }
+
+    private fun applyBufferSize() {
+        val size = previewBufferSize ?: return
+        surfaceTexture?.setDefaultBufferSize(size.width, size.height)
     }
 
     override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {

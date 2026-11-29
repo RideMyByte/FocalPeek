@@ -26,7 +26,16 @@ data class PhoneCameraInfo(
     val pixelArraySize: Size,
     val activeArray: Rect,
     val maxDigitalZoom: Float,
+    /** CameraCharacteristics.SENSOR_ORIENTATION (0, 90, 180 or 270). */
+    val sensorOrientation: Int = 90,
 ) {
+    /**
+     * True when the sensor's long side runs vertically on screen. FocalPeek is
+     * locked to portrait, so this is the case for the usual 90/270 sensors.
+     */
+    val rotatedInPortrait: Boolean
+        get() = sensorOrientation % 180 != 0
+
     /**
      * Actual imaging area: the physical sensor size shrunk to the active
      * array, in case the active rectangle is smaller than the pixel array.
@@ -59,6 +68,13 @@ data class PhoneCameraInfo(
         get() = lensFocalLengthMm?.let { focal ->
             2.0 * atan(effectiveSensorHeightMm / (2.0 * focal)) * 180.0 / PI
         }
+
+    /**
+     * FOV across the screen's horizontal axis in portrait (what the
+     * calibration markers measure): the sensor's short side when rotated.
+     */
+    val screenHorizontalFovDeg: Double?
+        get() = if (rotatedInPortrait) verticalFovDeg else horizontalFovDeg
 
     /** Diagonal field of view in degrees, or null if the focal length is unknown. */
     val diagonalFovDeg: Double?
