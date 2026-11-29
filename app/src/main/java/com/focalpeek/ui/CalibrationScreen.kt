@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,11 +16,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -44,19 +45,27 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -65,17 +74,17 @@ import com.focalpeek.camera.CameraPreviewView
 import com.focalpeek.camera.PhoneCameraRepository
 import com.focalpeek.data.model.CalibrationData
 import com.focalpeek.data.model.PhoneCameraInfo
-import kotlin.math.abs
-import kotlin.math.atan
+import com.focalpeek.math.PhotoCalibration
+import com.focalpeek.math.SimulationMath
 import kotlin.math.roundToInt
-import kotlin.math.tan
 import kotlinx.coroutines.launch
 
 /**
- * Calibrates a phone camera by photographing an object of known width at a
- * known distance and marking its edges on the preview.
+ * Calibrates a phone camera from a photo: take a picture of an object with a
+ * known length at a known distance, mark both ends of that length on the
+ * frozen photo, and the app derives the camera's real field of view.
  *
- * Zoom is locked to 1x: the calibration describes the camera's natural view.
+ * Zoom is locked to 1x so the photo shows the camera's natural, full view.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,16 +99,19 @@ fun CalibrationScreen(
     val calibration by viewModel.calibration.collectAsState()
 
     var selectedId by remember { mutableStateOf(cameras.firstOrNull()?.id) }
-    var leftFraction by remember { mutableFloatStateOf(0.35f) }
-    var rightFraction by remember { mutableFloatStateOf(0.65f) }
-    var widthText by remember { mutableStateOf("20") }
-    var widthUnit by remember { mutableStateOf("cm") }
-    var distanceText by remember { mutableStateOf("5") }
+    var lengthText by remember { mutableStateOf("29.7") }
+    var lengthUnit by remember { mutableStateOf("cm") }
+    var distanceText by remember { mutableStateOf("1") }
     var distanceUnit by remember { mutableStateOf("m") }
     var overrideText by remember { mutableStateOf("") }
     var cameraStatus by remember { mutableStateOf<String?>(null) }
-    var previewAspect by remember { mutableFloatStateOf(4f / 3f) }
-    var containerWidth by remember { mutableFloatStateOf(0f) }
+    var previewAspect by remember { mutableFloatStateOf(3f / 4f) }
+    var previewView by remember { mutableStateOf<CameraPreviewView?>(null) }
+
+    // Frozen calibration photo and the two marked points (normalized 0..1).
+    var photo by remember { mutableStateOf<ImageBitmap?>(null) }
+    var pointA by remember { mutableStateOf<Offset?>(null) }
+    var pointB by remember { mutableStateOf<Offset?>(null) }
 
     val selectedCamera = cameras.firstOrNull { it.id == selectedId }
     val storedCalibration = selectedId?.let { calibration[it] }
@@ -113,27 +125,38 @@ fun CalibrationScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> hasCameraPermission = granted }
 
-    // Re-read the stored override whenever the selection changes.
+    // A new camera needs a new photo; also re-read the stored override.
     LaunchedEffect(selectedId) {
         overrideText = selectedId?.let { calibration[it] }?.equivalentFocalOverrideMm?.toString() ?: ""
         cameraStatus = null
+        photo = null
+        pointA = null
+        pointB = null
     }
 
-    val widthM = widthText.toDoubleOrNull()?.let { if (widthUnit == "cm") it / 100.0 else it }
-    val distanceM = distanceText.toDoubleOrNull()?.let { if (distanceUnit == "cm") it / 100.0 else it }
-    // The markers measure along the screen's horizontal axis, which in the
-    // portrait UI is usually the sensor's short side.
-    val result = if (selectedCamera?.screenHorizontalFovDeg != null) {
-        computeCalibration(
-            baseHorizontalFovDeg = selectedCamera.screenHorizontalFovDeg!!,
-            leftFraction = leftFraction.toDouble(),
-            rightFraction = rightFraction.toDouble(),
-            objectWidthM = widthM ?: 0.0,
-            distanceM = distanceM ?: 0.0,
-        )
-    } else {
-        null
-    }
+    val lengthM = lengthText.replace(',', '.').toDoubleOrNull()
+        ?.let { if (lengthUnit == "cm") it / 100.0 else it }
+    val distanceM = distanceText.replace(',', '.').toDoubleOrNull()
+        ?.let { if (distanceUnit == "cm") it / 100.0 else it }
+    val currentPhoto = photo
+    val a = pointA
+    val b = pointB
+    val result: PhotoCalibration? =
+        if (currentPhoto != null && a != null && b != null && selectedCamera?.horizontalFovDeg != null) {
+            val w = currentPhoto.width.toDouble()
+            val h = currentPhoto.height.toDouble()
+            SimulationMath.calibrateFromPhoto(
+                reportedLongFovDeg = selectedCamera.horizontalFovDeg!!,
+                imageWidthPx = w,
+                imageHeightPx = h,
+                x1 = a.x * w, y1 = a.y * h,
+                x2 = b.x * w, y2 = b.y * h,
+                realLengthM = lengthM ?: 0.0,
+                distanceM = distanceM ?: 0.0,
+            )
+        } else {
+            null
+        }
 
     Scaffold(
         topBar = {
@@ -163,9 +186,10 @@ fun CalibrationScreen(
                 .padding(horizontal = 16.dp),
         ) {
             Text(
-                text = "Photograph an object of known width at a known distance, then drag the two " +
-                    "yellow markers to the left and right edge of the object. The app derives the " +
-                    "real field of view of this camera from your measurements.",
+                text = "1. Put an object with a known length (ruler, A4 sheet = 29.7 cm, door frame) " +
+                    "flat and facing the camera.\n" +
+                    "2. Measure the distance from the phone camera to the object.\n" +
+                    "3. Take a photo, then mark both ends of the known length with points A and B.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -192,7 +216,7 @@ fun CalibrationScreen(
                         Text("Camera access needed", style = MaterialTheme.typography.titleSmall)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Calibration uses the live camera preview at 1x zoom.",
+                            "Calibration takes a photo with the camera at 1x zoom.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Spacer(Modifier.height(12.dp))
@@ -201,13 +225,15 @@ fun CalibrationScreen(
                         }
                     }
                 }
-            } else {
-                // --- preview with edge markers ------------------------------
+                return@Column
+            }
+
+            if (currentPhoto == null) {
+                // --- step 1: live preview, take the photo --------------------
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(previewAspect)
-                        .onSizeChanged { containerWidth = it.width.toFloat() },
+                        .aspectRatio(previewAspect),
                     contentAlignment = Alignment.Center,
                 ) {
                     selectedId?.let { id ->
@@ -215,55 +241,17 @@ fun CalibrationScreen(
                             factory = { ctx ->
                                 val view = CameraPreviewView(ctx)
                                 view.onStatus = { cameraStatus = it }
+                                view.onPreviewRunning = { cameraStatus = null }
                                 view.onPreviewSize = { w, h ->
                                     if (h > 0) previewAspect = w.toFloat() / h
                                 }
+                                previewView = view
                                 view
                             },
                             update = { view -> view.startCamera(id, 1.0) },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
-
-                    // Visual marker lines (interaction happens on the layer below).
-                    if (cameraStatus == null && containerWidth > 0f) {
-                        MarkerLine(fraction = leftFraction, containerWidth = containerWidth)
-                        MarkerLine(fraction = rightFraction, containerWidth = containerWidth)
-                    }
-
-                    // Drag layer: static full-size surface, grabs the nearest marker.
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(selectedId) {
-                                var grabbed = 0 // 0 = left, 1 = right, -1 = none
-                                detectDragGestures(
-                                    onDragStart = { offset ->
-                                        val grabRadius = 48.dp.toPx()
-                                        val dLeft = abs(offset.x - leftFraction * size.width)
-                                        val dRight = abs(offset.x - rightFraction * size.width)
-                                        grabbed = when {
-                                            dLeft <= grabRadius && dLeft <= dRight -> 0
-                                            dRight <= grabRadius -> 1
-                                            else -> -1
-                                        }
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        if (grabbed < 0) return@detectDragGestures
-                                        val frac = (change.position.x / size.width).coerceIn(0.01f, 0.99f)
-                                        if (grabbed == 0) {
-                                            leftFraction = frac.coerceAtMost(rightFraction - 0.02f)
-                                        } else {
-                                            rightFraction = frac.coerceAtLeast(leftFraction + 0.02f)
-                                        }
-                                    },
-                                    onDragEnd = { grabbed = -1 },
-                                    onDragCancel = { grabbed = -1 },
-                                )
-                            },
-                    )
-
                     cameraStatus?.let { message ->
                         Box(
                             modifier = Modifier
@@ -275,199 +263,365 @@ fun CalibrationScreen(
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
-
-                // --- measurements -------------------------------------------
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = widthText,
-                        onValueChange = { widthText = it },
-                        label = { Text("Object width") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    UnitToggle(unit = widthUnit, onSelect = { widthUnit = it })
-                }
                 Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = distanceText,
-                        onValueChange = { distanceText = it },
-                        label = { Text("Distance to object") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    UnitToggle(unit = distanceUnit, onSelect = { distanceUnit = it })
-                }
-                Spacer(Modifier.height(12.dp))
-
-                // --- result ----------------------------------------------------
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        selectedCamera?.let { camera ->
-                            Row {
-                                Text(
-                                    "Reported wide-angle FOV (Camera2):",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    camera.horizontalFovDeg?.let { "%.1f°".format(it) } ?: "unknown",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                        }
-                        if (result != null) {
-                            // Show the calibrated FOV of the sensor's long side, the
-                            // value the simulation actually uses.
-                            val (_, factor) = result
-                            val realFov = (selectedCamera?.horizontalFovDeg ?: 0.0) * factor
-                            Row {
-                                Text(
-                                    "Measured object span:",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    objectSpanText(leftFraction, rightFraction, selectedCamera),
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            Row {
-                                Text(
-                                    "Calibrated FOV:",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    "%.1f°".format(realFov),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                            Row {
-                                Text(
-                                    "Correction factor:",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    "%.3fx".format(factor),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = cameraStatus == null,
+                    onClick = {
+                        val bitmap = previewView?.captureBitmap()
+                        if (bitmap == null) {
+                            scope.launch { snackbarHostState.showSnackbar("Preview not ready yet") }
                         } else {
-                            Text(
-                                "Enter width and distance and mark the object edges to see the result.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            photo = bitmap.asImageBitmap()
+                            pointA = null
+                            pointB = null
                         }
-                        if (storedCalibration != null) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Stored: factor %.3fx".format(storedCalibration.correctionFactor) +
-                                    (storedCalibration.equivalentFocalOverrideMm?.let {
-                                        " | override %.1f mm (35 mm equiv.)".format(it)
-                                    } ?: ""),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Button(
-                            enabled = result != null,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                result?.let { (_, factor) ->
-                                    selectedId?.let { id ->
-                                        viewModel.saveCalibration(id, CalibrationData(correctionFactor = factor))
-                                        scope.launch { snackbarHostState.showSnackbar("Calibration saved") }
-                                    }
-                                }
-                            },
-                        ) {
-                            Text("Save calibration")
-                        }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
+                    },
+                ) { Text("Take calibration photo") }
+            } else {
+                // --- step 2: mark the known length on the photo ---------------
+                Text(
+                    when {
+                        a == null -> "Tap the first end of the known length (A)."
+                        b == null -> "Tap the other end (B)."
+                        else -> "Drag anywhere to fine-tune the nearest point; tap to move it there."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                MeasurePhoto(
+                    photo = currentPhoto,
+                    pointA = a,
+                    pointB = b,
+                    onPointA = { pointA = it },
+                    onPointB = { pointB = it },
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        photo = null
+                        pointA = null
+                        pointB = null
+                    },
+                ) { Text("Retake photo") }
+            }
+            Spacer(Modifier.height(12.dp))
 
-                // --- manual override ---------------------------------------------
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Manual override", style = MaterialTheme.typography.titleSmall)
+            // --- measurements -------------------------------------------------
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = lengthText,
+                    onValueChange = { lengthText = it },
+                    label = { Text("Real length A–B") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                UnitToggle(unit = lengthUnit, onSelect = { lengthUnit = it })
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = distanceText,
+                    onValueChange = { distanceText = it },
+                    label = { Text("Distance camera → object") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                UnitToggle(unit = distanceUnit, onSelect = { distanceUnit = it })
+            }
+            Spacer(Modifier.height(12.dp))
+
+            // --- result -------------------------------------------------------
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    selectedCamera?.horizontalFovDeg?.let {
+                        ResultRow("Reported FOV (long side):", "%.1f°".format(it))
+                    }
+                    if (result != null) {
+                        ResultRow("Measured FOV (long side):", "%.1f°".format(result.realLongFovDeg), bold = true)
+                        ResultRow("Measured 35 mm equivalent:", "%.1f mm".format(result.equivalentFocalMm))
+                        ResultRow("Correction factor:", "%.3fx".format(result.correctionFactor), bold = true)
+                        if (result.correctionFactor !in 0.8..1.25) {
+                            Text(
+                                "Unusually large deviation – check length, distance and the marked points.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    } else {
                         Text(
-                            "Instead of the measured correction, force this camera to behave like a " +
-                                "lens with a known 35 mm full-frame equivalent focal length (diagonal " +
-                                "based). This ignores the correction factor.",
+                            if (currentPhoto == null) {
+                                "Take a photo to start."
+                            } else {
+                                "Mark A and B and enter length and distance to see the result."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedTextField(
-                            value = overrideText,
-                            onValueChange = { overrideText = it },
-                            label = { Text("Equivalent focal length (mm)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    }
+                    if (storedCalibration != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Stored: factor %.3fx".format(storedCalibration.correctionFactor) +
+                                (storedCalibration.equivalentFocalOverrideMm?.let {
+                                    " | override %.1f mm (35 mm equiv.)".format(it)
+                                } ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
                         )
-                        Row {
-                            Button(
-                                enabled = overrideText.toDoubleOrNull()?.let { it > 0 } == true,
-                                onClick = {
-                                    selectedId?.let { id ->
-                                        viewModel.saveCalibration(
-                                            id,
-                                            CalibrationData(
-                                                correctionFactor = storedCalibration?.correctionFactor ?: 1.0,
-                                                equivalentFocalOverrideMm = overrideText.toDoubleOrNull(),
-                                            ),
-                                        )
-                                        scope.launch { snackbarHostState.showSnackbar("Override saved") }
-                                    }
-                                },
-                            ) { Text("Save override") }
-                            Spacer(Modifier.width(8.dp))
-                            OutlinedButton(
-                                enabled = storedCalibration != null,
-                                onClick = {
-                                    selectedId?.let { id ->
-                                        viewModel.clearCalibration(id)
-                                        overrideText = ""
-                                        scope.launch { snackbarHostState.showSnackbar("Calibration reset") }
-                                    }
-                                },
-                            ) { Text("Reset") }
-                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        enabled = result != null,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val id = selectedId
+                            if (result != null && id != null) {
+                                viewModel.saveCalibration(id, CalibrationData(correctionFactor = result.correctionFactor))
+                                scope.launch { snackbarHostState.showSnackbar("Calibration saved") }
+                            }
+                        },
+                    ) {
+                        Text("Save calibration")
                     }
                 }
-                Spacer(Modifier.height(16.dp))
             }
+            Spacer(Modifier.height(12.dp))
+
+            // --- manual override ---------------------------------------------
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Manual override", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Instead of the measured correction, force this camera to behave like a " +
+                            "lens with a known 35 mm full-frame equivalent focal length (diagonal " +
+                            "based). This ignores the correction factor.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = overrideText,
+                        onValueChange = { overrideText = it },
+                        label = { Text("Equivalent focal length (mm)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    )
+                    Row {
+                        Button(
+                            enabled = overrideText.replace(',', '.').toDoubleOrNull()?.let { it > 0 } == true,
+                            onClick = {
+                                selectedId?.let { id ->
+                                    viewModel.saveCalibration(
+                                        id,
+                                        CalibrationData(
+                                            correctionFactor = storedCalibration?.correctionFactor ?: 1.0,
+                                            equivalentFocalOverrideMm = overrideText.replace(',', '.').toDoubleOrNull(),
+                                        ),
+                                    )
+                                    scope.launch { snackbarHostState.showSnackbar("Override saved") }
+                                }
+                            },
+                        ) { Text("Save override") }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            enabled = storedCalibration != null,
+                            onClick = {
+                                selectedId?.let { id ->
+                                    viewModel.clearCalibration(id)
+                                    overrideText = ""
+                                    scope.launch { snackbarHostState.showSnackbar("Calibration reset") }
+                                }
+                            },
+                        ) { Text("Reset") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
 
-/** A thin vertical marker line at [fraction] (0..1) of [containerWidth] px. */
 @Composable
-private fun MarkerLine(fraction: Float, containerWidth: Float) {
+private fun ResultRow(label: String, value: String, bold: Boolean = false) {
+    Row {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (bold) FontWeight.SemiBold else null,
+        )
+    }
+}
+
+private val MarkerColor = Color(0xFFEAB308)
+
+/**
+ * The frozen calibration photo with two measurement points.
+ *
+ * Touch handling: every touch on the photo is consumed (the surrounding
+ * scroll never steals it). The first two taps place A and B. After that, a
+ * tap moves the nearest point to the tap position, and a drag moves the
+ * nearest point *relative* to the finger, so the finger never covers it.
+ * While dragging, a magnifier shows the area around the point.
+ */
+@Composable
+private fun MeasurePhoto(
+    photo: ImageBitmap,
+    pointA: Offset?,
+    pointB: Offset?,
+    onPointA: (Offset) -> Unit,
+    onPointB: (Offset) -> Unit,
+) {
+    // 0 = A, 1 = B, -1 = none being dragged.
+    var activePoint by remember { mutableIntStateOf(-1) }
+    // Current points as seen by the gesture coroutine (callbacks update the parent).
+    val latestA by androidx.compose.runtime.rememberUpdatedState(pointA)
+    val latestB by androidx.compose.runtime.rememberUpdatedState(pointB)
+
     Box(
         modifier = Modifier
-            .fillMaxHeight()
-            .width(3.dp)
-            .offset {
-                IntOffset((fraction * containerWidth).roundToInt() - 2, 0)
+            .fillMaxWidth()
+            .aspectRatio(photo.width.toFloat() / photo.height)
+            .pointerInput(photo) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val w = size.width.toFloat()
+                    val h = size.height.toFloat()
+                    fun normalized(p: Offset) = Offset(
+                        (p.x / w).coerceIn(0f, 1f),
+                        (p.y / h).coerceIn(0f, 1f),
+                    )
+                    val downN = normalized(down.position)
+                    val a = latestA
+                    val b = latestB
+                    val target: Int
+                    val created: Boolean
+                    when {
+                        a == null -> { target = 0; created = true; onPointA(downN) }
+                        b == null -> { target = 1; created = true; onPointB(downN) }
+                        else -> {
+                            created = false
+                            val da = (Offset(a.x * w, a.y * h) - down.position).getDistance()
+                            val db = (Offset(b.x * w, b.y * h) - down.position).getDistance()
+                            target = if (da <= db) 0 else 1
+                        }
+                    }
+                    val start = if (target == 0) latestA ?: downN else latestB ?: downN
+                    val set: (Offset) -> Unit = if (target == 0) onPointA else onPointB
+                    var moved = false
+                    activePoint = target
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        val delta = change.position - down.position
+                        if (!moved && delta.getDistance() > viewConfiguration.touchSlop) moved = true
+                        if (moved) {
+                            set(
+                                Offset(
+                                    (start.x + delta.x / w).coerceIn(0f, 1f),
+                                    (start.y + delta.y / h).coerceIn(0f, 1f),
+                                ),
+                            )
+                        }
+                        change.consume()
+                    }
+                    if (!moved && !created) set(downN)
+                    activePoint = -1
+                }
+            },
+    ) {
+        Image(
+            bitmap = photo,
+            contentDescription = "Calibration photo",
+            contentScale = ContentScale.FillBounds,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Canvas(Modifier.fillMaxSize()) {
+            val pa = pointA?.let { Offset(it.x * size.width, it.y * size.height) }
+            val pb = pointB?.let { Offset(it.x * size.width, it.y * size.height) }
+            if (pa != null && pb != null) {
+                drawLine(Color.Black.copy(alpha = 0.6f), pa, pb, strokeWidth = 4.dp.toPx())
+                drawLine(MarkerColor, pa, pb, strokeWidth = 2.dp.toPx())
             }
-            .background(Color(0xFFEAB308)),
+            pa?.let { drawMarker(it) }
+            pb?.let { drawMarker(it) }
+
+            val active = when (activePoint) {
+                0 -> pointA
+                1 -> pointB
+                else -> null
+            }
+            if (active != null) drawMagnifier(photo, active)
+        }
+    }
+}
+
+/** Crosshair with a ring, readable on bright and dark backgrounds. */
+private fun DrawScope.drawMarker(p: Offset) {
+    val r = 12.dp.toPx()
+    val arm = 18.dp.toPx()
+    val thin = 1.5.dp.toPx()
+    drawCircle(Color.Black.copy(alpha = 0.6f), radius = r, center = p, style = Stroke(width = 4.dp.toPx()))
+    drawCircle(MarkerColor, radius = r, center = p, style = Stroke(width = 2.dp.toPx()))
+    drawLine(MarkerColor, Offset(p.x - arm, p.y), Offset(p.x + arm, p.y), strokeWidth = thin)
+    drawLine(MarkerColor, Offset(p.x, p.y - arm), Offset(p.x, p.y + arm), strokeWidth = thin)
+}
+
+/**
+ * Draws a 4x magnifier of the photo around [point] (normalized) in the
+ * corner farthest from the point.
+ */
+private fun DrawScope.drawMagnifier(photo: ImageBitmap, point: Offset) {
+    val loupe = 128.dp.toPx()
+    val margin = 8.dp.toPx()
+    val magnification = 4f
+    val left = if (point.x < 0.5f) size.width - loupe - margin else margin
+    val top = if (point.y < 0.5f) size.height - loupe - margin else margin
+
+    // Source square in photo pixels, clamped to the photo.
+    val scale = photo.width / size.width
+    val srcSize = (loupe / magnification * scale).roundToInt()
+        .coerceAtMost(minOf(photo.width, photo.height))
+    val px = point.x * photo.width
+    val py = point.y * photo.height
+    val srcX = (px - srcSize / 2f).roundToInt().coerceIn(0, photo.width - srcSize)
+    val srcY = (py - srcSize / 2f).roundToInt().coerceIn(0, photo.height - srcSize)
+
+    drawRect(Color.Black, topLeft = Offset(left - 2f, top - 2f), size = Size(loupe + 4f, loupe + 4f))
+    drawImage(
+        image = photo,
+        srcOffset = IntOffset(srcX, srcY),
+        srcSize = IntSize(srcSize, srcSize),
+        dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+        dstSize = IntSize(loupe.roundToInt(), loupe.roundToInt()),
     )
+    drawRect(
+        MarkerColor,
+        topLeft = Offset(left, top),
+        size = Size(loupe, loupe),
+        style = Stroke(width = 2.dp.toPx()),
+    )
+    // Crosshair at the point's position inside the magnified square.
+    val cx = left + (px - srcX) / srcSize * loupe
+    val cy = top + (py - srcY) / srcSize * loupe
+    val thin = 1.dp.toPx()
+    drawLine(Color.Red, Offset(left, cy), Offset(left + loupe, cy), strokeWidth = thin)
+    drawLine(Color.Red, Offset(cx, top), Offset(cx, top + loupe), strokeWidth = thin)
 }
 
 @Composable
@@ -492,49 +646,4 @@ private fun shortCameraLabel(camera: PhoneCameraInfo): String {
         else -> "Back"
     }
     return if (equivalent != null) "$facing ${equivalent.toInt()} mm" else facing
-}
-
-/**
- * Computes the calibrated horizontal FOV from the calibration geometry.
- *
- * Model: pinhole projection around the optical axis. A marker at frame fraction
- * [u] sits at angle atan((u - 0.5) * tan(nominalHalfFov)) from the axis. The
- * object's true angular width is 2 * atan(width / (2 * distance)); scaling the
- * nominal FOV by the ratio of the two angles yields the real FOV (a local
- * linear approximation, accurate when the object is near the frame center).
- *
- * Returns (realFovDeg, correctionFactor) or null when the inputs are invalid.
- */
-internal fun computeCalibration(
-    baseHorizontalFovDeg: Double,
-    leftFraction: Double,
-    rightFraction: Double,
-    objectWidthM: Double,
-    distanceM: Double,
-): Pair<Double, Double>? {
-    if (rightFraction - leftFraction < 0.01) return null
-    if (objectWidthM <= 0.0 || distanceM <= 0.0) return null
-    if (baseHorizontalFovDeg <= 0.0) return null
-
-    val nominalHalf = Math.toRadians(baseHorizontalFovDeg / 2.0)
-    val a1 = atan((leftFraction - 0.5) * tan(nominalHalf))
-    val a2 = atan((rightFraction - 0.5) * tan(nominalHalf))
-    val span = a2 - a1
-    if (span <= 0.0) return null
-
-    val objectAngle = 2.0 * atan(objectWidthM / (2.0 * distanceM))
-    val scale = objectAngle / span
-    return (baseHorizontalFovDeg * scale) to scale
-}
-
-private fun objectSpanText(
-    leftFraction: Float,
-    rightFraction: Float,
-    camera: PhoneCameraInfo?,
-): String {
-    val fov = camera?.screenHorizontalFovDeg ?: return "unknown"
-    val nominalHalf = Math.toRadians(fov / 2.0)
-    val a1 = atan((leftFraction - 0.5) * tan(nominalHalf))
-    val a2 = atan((rightFraction - 0.5) * tan(nominalHalf))
-    return "%.2f°".format(Math.toDegrees(a2 - a1))
 }

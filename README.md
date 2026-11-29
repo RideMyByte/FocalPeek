@@ -22,8 +22,9 @@ corresponding angle of view. Point your phone at a scene and see — in real tim
   live preview (e.g. 70-200 at 135 mm vs. 100-400 at 300 mm).
 - **3:2 framing lines** — optional viewfinder framing grid with rule-of-thirds
   overlay.
-- **Calibration** — photograph an object of known width at a known distance,
-  drag the edge markers over the object, and FocalPeek derives the real FOV of
+- **Calibration** — take a photo of an object with a known length at a known
+  distance, mark both ends of that length on the photo (any direction, with a
+  magnifier for precise placement), and FocalPeek derives the real FOV of
   each phone camera and stores a per-camera correction factor. A manual
   35 mm-equivalent override per camera is also available.
 - **Capture** — the shutter saves a screenshot of the current frame with the
@@ -71,13 +72,19 @@ Camera2 reports FOV-relevant values that can deviate from reality (sensor
 reticle size, per-device tuning). The calibration screen measures the true
 field of view:
 
-1. Place an object of **known width** (e.g. an A4 sheet: 210 mm) at a known
-   **distance** from the phone.
-2. Drag the two yellow edge markers onto the object's edges.
-3. FocalPeek computes the object's angular width from width/distance and the
-   span you marked in the preview, and derives the camera's real horizontal
-   FOV plus a correction factor that is applied to that camera in the main
-   simulation.
+1. Place an object with a **known length** (e.g. an A4 sheet: 297 mm) flat
+   and facing the camera, and measure its **distance** from the phone camera.
+2. Take a calibration photo (1x zoom, full sensor view).
+3. Mark both ends of the known length on the frozen photo as points A and B.
+   Taps place a point; drags move the nearest point relative to the finger,
+   with a magnifier.
+4. FocalPeek uses the pinhole model: a length L at distance D spans
+   `f = pixelLength · D / L` pixels of focal length, which gives the real
+   FOV along the sensor's long side, `2 · atan(longSidePx / 2 / f)`, and a
+   correction factor that is applied to that camera in the main simulation.
+
+For best results keep the object near the image center (lens distortion is
+smallest there) and the phone parallel to it.
 
 Zoom is locked at 1x during calibration. A manual equivalent-focal override
 per camera is available as a quick alternative.

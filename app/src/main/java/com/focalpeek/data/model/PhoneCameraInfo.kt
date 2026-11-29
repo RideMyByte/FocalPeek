@@ -69,13 +69,6 @@ data class PhoneCameraInfo(
             2.0 * atan(effectiveSensorHeightMm / (2.0 * focal)) * 180.0 / PI
         }
 
-    /**
-     * FOV across the screen's horizontal axis in portrait (what the
-     * calibration markers measure): the sensor's short side when rotated.
-     */
-    val screenHorizontalFovDeg: Double?
-        get() = if (rotatedInPortrait) verticalFovDeg else horizontalFovDeg
-
     /** Diagonal field of view in degrees, or null if the focal length is unknown. */
     val diagonalFovDeg: Double?
         get() = lensFocalLengthMm?.let { focal ->
