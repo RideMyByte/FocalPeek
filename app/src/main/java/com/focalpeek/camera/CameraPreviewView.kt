@@ -46,6 +46,13 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     private var surfaceReady = false
 
     /**
+     * Stream size chosen for the open camera. TextureView resets the
+     * SurfaceTexture's default buffer size to the view size on every layout
+     * change, so this has to be re-applied (see [onSurfaceTextureSizeChanged]).
+     */
+    private var previewBufferSize: Size? = null
+
+    /**
      * The camera the UI last requested, kept so it can be reopened after the
      * system disconnects the device (e.g. while the app is in the background)
      * or after the preview surface is recreated.
@@ -188,6 +195,7 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             onStatus?.invoke("Cannot read camera configuration")
             return
         }
+        previewBufferSize = bufferSize
         surfaceTexture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
         Log.d(TAG, "Opening camera $cameraId with preview buffer ${bufferSize.width}x${bufferSize.height}")
         val surface = Surface(surfaceTexture)
@@ -248,6 +256,12 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
             cameraDevice = device
             currentCameraId = device.id
             val surface = previewSurface ?: return
+            // The view may have been re-laid out (new aspect ratio) since
+            // openCamera(), which makes TextureView overwrite the buffer size
+            // with the view size. Re-apply the stream size right before the
+            // session is configured, otherwise the camera picks the nearest
+            // supported size and the image is stretched.
+            applyBufferSize()
             try {
                 device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
@@ -322,6 +336,7 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     }
 
     private fun closeCamera() {
+        previewBufferSize = null
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -379,7 +394,14 @@ class CameraPreviewView(context: Context) : TextureView(context), TextureView.Su
     }
 
     override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, width: Int, height: Int) {
-        // Ignore: buffer size is fixed at open time.
+        // TextureView has just set the default buffer size to the view size;
+        // restore the camera stream size so the frames keep their aspect ratio.
+        applyBufferSize()
+    }
+
+    private fun applyBufferSize() {
+        val size = previewBufferSize ?: return
+        surfaceTexture?.setDefaultBufferSize(size.width, size.height)
     }
 
     override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
