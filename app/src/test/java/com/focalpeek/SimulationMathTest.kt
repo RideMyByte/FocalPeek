@@ -198,4 +198,57 @@ class SimulationMathTest {
         assertEquals(4000, region.width)
         assertEquals(3000, region.height)
     }
+
+    // --- photo calibration ---------------------------------------------
+
+    // Synthetic camera: 1500 x 2000 px portrait photo, focal length 1200 px.
+    // A 0.5 m segment at 2 m projects to 0.25 * 1200 = 300 px.
+    private val trueLongFovDeg = Math.toDegrees(2.0 * kotlin.math.atan(1000.0 / 1200.0))
+
+    @Test
+    fun photoCalibration_recoversFovFromCenteredSegment() {
+        val r = SimulationMath.calibrateFromPhoto(
+            reportedLongFovDeg = 70.0,
+            imageWidthPx = 1500.0, imageHeightPx = 2000.0,
+            x1 = 600.0, y1 = 1000.0, x2 = 900.0, y2 = 1000.0,
+            realLengthM = 0.5, distanceM = 2.0,
+        )
+        assertNotNull(r)
+        assertEquals(trueLongFovDeg, r!!.realLongFovDeg, 1e-9)
+        assertEquals(trueLongFovDeg / 70.0, r.correctionFactor, 1e-9)
+        assertEquals(43.266615305567875 * 1200.0 / 2500.0, r.equivalentFocalMm, 1e-9)
+    }
+
+    @Test
+    fun photoCalibration_isIndependentOfPositionAndDirection() {
+        // Same 300 px length, off-center and diagonal (180 x 240 px).
+        val r = SimulationMath.calibrateFromPhoto(
+            reportedLongFovDeg = 70.0,
+            imageWidthPx = 1500.0, imageHeightPx = 2000.0,
+            x1 = 100.0, y1 = 1600.0, x2 = 280.0, y2 = 1840.0,
+            realLengthM = 0.5, distanceM = 2.0,
+        )
+        assertEquals(trueLongFovDeg, r!!.realLongFovDeg, 1e-9)
+    }
+
+    @Test
+    fun photoCalibration_usesLongSideInLandscapeToo() {
+        val r = SimulationMath.calibrateFromPhoto(
+            reportedLongFovDeg = 70.0,
+            imageWidthPx = 2000.0, imageHeightPx = 1500.0,
+            x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 300.0,
+            realLengthM = 0.5, distanceM = 2.0,
+        )
+        assertEquals(trueLongFovDeg, r!!.realLongFovDeg, 1e-9)
+    }
+
+    @Test
+    fun photoCalibration_rejectsInvalidInput() {
+        fun run(len: Double, dist: Double, x2: Double) = SimulationMath.calibrateFromPhoto(
+            70.0, 1500.0, 2000.0, 0.0, 0.0, x2, 0.0, len, dist,
+        )
+        assertNull(run(0.0, 2.0, 300.0))
+        assertNull(run(0.5, 0.0, 300.0))
+        assertNull(run(0.5, 2.0, 5.0)) // segment too short
+    }
 }

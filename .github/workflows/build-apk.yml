@@ -11,6 +11,11 @@ on:
 permissions:
   contents: write
 
+# Never run two release builds for main at the same time.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,6 +44,7 @@ jobs:
           name="FocalPeek-${version}-debug.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "$name"
           echo "file=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -51,3 +57,29 @@ jobs:
         with:
           tag_name: ${{ github.event.release.tag_name }}
           files: ${{ steps.apk.outputs.file }}
+
+      # Automatic release: every push to main whose versionName has no tag yet
+      # gets tag v<versionName> and a release with the APK. Bump versionName
+      # in app/build.gradle.kts to ship a new release.
+      - name: Check whether this version is already released
+        id: tagcheck
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          tag="v${{ steps.apk.outputs.version }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Tag $tag already exists, skipping release."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release for new version
+        if: steps.tagcheck.outputs.new == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tagcheck.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: FocalPeek ${{ steps.apk.outputs.version }}
+          files: ${{ steps.apk.outputs.file }}
+          generate_release_notes: true

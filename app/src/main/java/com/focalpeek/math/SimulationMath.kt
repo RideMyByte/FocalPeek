@@ -152,4 +152,62 @@ object SimulationMath {
         return tan(degreesToRadians(phoneHorizontalFovDeg / 2.0)) /
             tan(degreesToRadians(targetHorizontalFovDeg / 2.0))
     }
+
+    /**
+     * Derives a camera's real field of view from a calibration photo.
+     *
+     * Pinhole model: a segment of real length L lying in a plane parallel to
+     * the sensor at distance D projects to L / D on the normalized image
+     * plane, wherever it sits in the frame. Its length in pixels therefore
+     * gives the focal length in pixels, f = pixelLength * D / L, and with it
+     * the FOV along the photo's long side (the sensor's long side, which the
+     * simulation zooms against): 2 * atan((longSidePx / 2) / f).
+     *
+     * The photo must show the full sensor area (1x zoom, stream with the
+     * active array's aspect ratio). Points are in photo pixels.
+     *
+     * @param reportedLongFovDeg the FOV of the sensor's long side as reported by Camera2
+     * @return null when the inputs are invalid or the marked segment is too short
+     */
+    fun calibrateFromPhoto(
+        reportedLongFovDeg: Double,
+        imageWidthPx: Double,
+        imageHeightPx: Double,
+        x1: Double,
+        y1: Double,
+        x2: Double,
+        y2: Double,
+        realLengthM: Double,
+        distanceM: Double,
+    ): PhotoCalibration? {
+        if (reportedLongFovDeg <= 0.0 || imageWidthPx <= 0.0 || imageHeightPx <= 0.0) return null
+        if (realLengthM <= 0.0 || distanceM <= 0.0) return null
+        val pixelLength = kotlin.math.hypot(x2 - x1, y2 - y1)
+        if (pixelLength < MIN_CALIBRATION_SEGMENT_PX) return null
+        val focalPx = pixelLength * distanceM / realLengthM
+        val longPx = maxOf(imageWidthPx, imageHeightPx)
+        val diagonalPx = kotlin.math.hypot(imageWidthPx, imageHeightPx)
+        val realLongFov = radiansToDegrees(2.0 * atan(longPx / 2.0 / focalPx))
+        return PhotoCalibration(
+            realLongFovDeg = realLongFov,
+            correctionFactor = realLongFov / reportedLongFovDeg,
+            equivalentFocalMm = ReferenceSensor.DIAGONAL_MM * focalPx / diagonalPx,
+        )
+    }
+
+    /** Shorter marked segments are too imprecise to calibrate from. */
+    const val MIN_CALIBRATION_SEGMENT_PX = 20.0
 }
+
+/**
+ * Result of [SimulationMath.calibrateFromPhoto].
+ *
+ * @property realLongFovDeg measured FOV along the sensor's long side
+ * @property correctionFactor measured / reported FOV
+ * @property equivalentFocalMm measured 35 mm equivalent focal length (diagonal based)
+ */
+data class PhotoCalibration(
+    val realLongFovDeg: Double,
+    val correctionFactor: Double,
+    val equivalentFocalMm: Double,
+)
